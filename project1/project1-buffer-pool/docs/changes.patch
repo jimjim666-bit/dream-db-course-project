@@ -1,0 +1,893 @@
+diff --git a/buffer/buffer_pool_manager_instance.cpp b/buffer/buffer_pool_manager_instance.cpp
+index 4cea065..bc4dd52 100644
+--- a/buffer/buffer_pool_manager_instance.cpp
++++ b/buffer/buffer_pool_manager_instance.cpp
+@@ -12,8 +12,8 @@
+ 
+ #include "buffer/buffer_pool_manager_instance.h"
+ 
+-#include "common/exception.h"
+ #include "common/macros.h"
++#include "storage/page/page.h"
+ 
+ namespace bustub {
+ 
+@@ -23,9 +23,7 @@ BufferPoolManagerInstance::BufferPoolManagerInstance(size_t pool_size, DiskManag
+   // we allocate a consecutive memory space for the buffer pool
+   pages_ = new Page[pool_size_];
+   page_table_ = new ExtendibleHashTable<page_id_t, frame_id_t>(bucket_size_);
+-  // initially, every page is not in the buffer pool and all the page slots are in the free list
+   replacer_ = new LRUKReplacer(pool_size, replacer_k);
+-  // create locks and condition variables
+ 
+   // Initially, every page is in the free list.
+   for (size_t i = 0; i < pool_size_; ++i) {
+@@ -39,186 +37,155 @@ BufferPoolManagerInstance::~BufferPoolManagerInstance() {
+   delete replacer_;
+ }
+ 
+-auto BufferPoolManagerInstance::NewPgImp(page_id_t *page_id) -> Page * {
+-  // 通过互斥锁确保多线程安全
+-  std::scoped_lock<std::mutex> lock(latch_);
++auto BufferPoolManagerInstance::AllocatePage() -> page_id_t { return next_page_id_.fetch_add(1); }
+ 
+-  // 检查是否有空闲的页面
+-  bool is_free_page = false;
+-  for (size_t i = 0; i < pool_size_; i++) {
+-    if (pages_[i].GetPinCount() == 0) {
+-      is_free_page = true;
+-      break;
+-    }
++auto BufferPoolManagerInstance::GetAvailableFrame(frame_id_t *frame_id) -> bool {
++  // 先从空闲链表拿，再让 replacer 挑一个可驱逐的受害者
++  if (!free_list_.empty()) {
++    *frame_id = free_list_.front();
++    free_list_.pop_front();
++    return true;
+   }
+-
+-  // 如果没有空闲页面，返回nullptr
+-  if (!is_free_page) {
+-    return nullptr;
++  if (!replacer_->Evict(frame_id)) {
++    return false;
+   }
++  // 被淘汰的帧如果还脏，必须先把它的内容写回磁盘，否则数据就丢了
++  Page &victim = pages_[*frame_id];
++  if (victim.page_id_ != INVALID_PAGE_ID && victim.is_dirty_) {
++    disk_manager_->WritePage(victim.page_id_, victim.GetData());
++    victim.is_dirty_ = false;
++  }
++  return true;
++}
+ 
+-  // 分配一个新的页面ID
+-  *page_id = AllocatePage();
++auto BufferPoolManagerInstance::NewPgImp(page_id_t *page_id) -> Page * {
++  std::scoped_lock<std::mutex> lock(latch_);
+ 
++  // 先抢帧，抢不到就直接返回 nullptr。
++  // 原实现先 AllocatePage() 再抢帧，抢不到时白白烧掉一个 page id。
+   frame_id_t frame_id;
++  if (!GetAvailableFrame(&frame_id)) {
++    return nullptr;
++  }
+ 
+-  // 检查空闲列表是否为空
+-  if (!free_list_.empty()) {
+-    // 从空闲列表中获取一个frame_id
+-    frame_id = free_list_.front();
+-    free_list_.pop_front();
+-  } else {
+-    // 如果空闲列表为空，则尝试逐出一个页面
+-    if (!replacer_->Evict(&frame_id)) {
+-      // 如果逐出失败，返回nullptr
+-      return nullptr;
+-    }
+-
+-    // 获取被逐出页面的ID
+-    page_id_t evicted_page_id = pages_[frame_id].GetPageId();
+-
+-    // 如果被逐出的页面是脏的，则将其写回磁盘
+-    if (pages_[frame_id].IsDirty()) {
+-      disk_manager_->WritePage(evicted_page_id, pages_[frame_id].GetData());
+-      pages_[frame_id].is_dirty_ = false;
+-    }
+-
+-    // 重置被逐出的页面内存
+-    pages_[frame_id].ResetMemory();
++  const page_id_t new_page_id = AllocatePage();
++  Page &frame = pages_[frame_id];
+ 
+-    // 从页表中移除被逐出的页面
+-    page_table_->Remove(evicted_page_id);
++  // 被淘汰的旧页要从页表里摘掉，否则页表里会留下指向这个帧的野条目
++  if (frame.page_id_ != INVALID_PAGE_ID) {
++    page_table_->Remove(frame.page_id_);
+   }
+ 
+-  // 在页表中插入新页面
+-  page_table_->Insert(*page_id, frame_id);
++  frame.ResetMemory();
++  frame.page_id_ = new_page_id;
++  frame.is_dirty_ = false;
++  frame.pin_count_ = 1;
+ 
+-  // 初始化新页面的元数据
+-  pages_[frame_id].page_id_ = *page_id;
+-  pages_[frame_id].pin_count_ = 1;
++  page_table_->Insert(new_page_id, frame_id);
+ 
+-  // 记录页面访问和设置页面为不可逐出
++  // 记录访问历史，并把它 pin 住（不可驱逐）
+   replacer_->RecordAccess(frame_id);
+   replacer_->SetEvictable(frame_id, false);
+ 
+-  return &pages_[frame_id];
++  *page_id = new_page_id;
++  return &frame;
+ }
+ 
+ auto BufferPoolManagerInstance::FetchPgImp(page_id_t page_id) -> Page * {
+-  // 通过互斥锁确保多线程安全
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
++  // 1. 命中缓冲池
+   frame_id_t frame_id;
+-
+-  // 尝试从页表中查找页面
+   if (page_table_->Find(page_id, frame_id)) {
+-    // 如果找到了页面，增加其引用计数并返回该页面
+-    pages_[frame_id].pin_count_++;
++    Page &frame = pages_[frame_id];
++    frame.pin_count_++;
+     replacer_->RecordAccess(frame_id);
+     replacer_->SetEvictable(frame_id, false);
+-    return &pages_[frame_id];
++    return &frame;
+   }
+ 
+-  // 检查是否有未被引用的页面
+-  bool is_free_page = false;
+-  for (size_t i = 0; i < pool_size_; i++) {
+-    if (pages_[i].GetPinCount() == 0) {
+-      is_free_page = true;
+-      break;
+-    }
+-  }
+-
+-  // 如果没有未被引用的页面，则返回空指针
+-  if (!is_free_page) {
++  // 2. 未命中：需要一个可复用的帧
++  if (!GetAvailableFrame(&frame_id)) {
+     return nullptr;
+   }
+ 
+-  // 从空闲列表或通过逐出操作获取一个空闲帧
+-  if (!free_list_.empty()) {
+-    frame_id = free_list_.front();
+-    free_list_.pop_front();
+-  } else {
+-    if (!replacer_->Evict(&frame_id)) {
+-      // 如果无法逐出页面，则返回空指针
+-      return nullptr;
+-    }
+-    // 处理被逐出的页面
+-    auto evicted_page_id = pages_[frame_id].GetPageId();
+-    if (pages_[frame_id].IsDirty()) {
+-      // 如果页面是脏的，则写回磁盘
+-      disk_manager_->WritePage(evicted_page_id, pages_[frame_id].GetData());
+-      pages_[frame_id].is_dirty_ = false;
+-    }
+-    // 重置页面内容
+-    pages_[frame_id].ResetMemory();
+-    page_table_->Remove(evicted_page_id);
++  Page &frame = pages_[frame_id];
++  if (frame.page_id_ != INVALID_PAGE_ID) {
++    page_table_->Remove(frame.page_id_);
+   }
+ 
+-  // 将新页面加载到帧中
+-  disk_manager_->ReadPage(page_id, pages_[frame_id].GetData());
++  frame.ResetMemory();
++  frame.page_id_ = page_id;
++  frame.is_dirty_ = false;
++  frame.pin_count_ = 1;
++
++  // 从磁盘读进来
++  disk_manager_->ReadPage(page_id, frame.GetData());
+   page_table_->Insert(page_id, frame_id);
+-  pages_[frame_id].page_id_ = page_id;
+-  pages_[frame_id].pin_count_ = 1;
++
+   replacer_->RecordAccess(frame_id);
+   replacer_->SetEvictable(frame_id, false);
+ 
+-  return &pages_[frame_id];
++  return &frame;
+ }
+ 
+ auto BufferPoolManagerInstance::UnpinPgImp(page_id_t page_id, bool is_dirty) -> bool {
+-  // 通过互斥锁确保多线程安全
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+   frame_id_t frame_id;
+-  // 如果在页表中找不到该页面，返回false
+   if (!page_table_->Find(page_id, frame_id)) {
+     return false;
+   }
+ 
+-  // 如果页面的引用计数已经为0或更小，返回false
+-  if (pages_[frame_id].GetPinCount() <= 0) {
++  Page &frame = pages_[frame_id];
++  if (frame.pin_count_ <= 0) {
+     return false;
+   }
+ 
+-  // 根据is_dirty标志设置页面的脏状态
++  // 只置位、不清位：一个页只要被弄脏过就一直脏，直到 flush
+   if (is_dirty) {
+-    pages_[frame_id].is_dirty_ = true;
++    frame.is_dirty_ = true;
+   }
++  frame.pin_count_--;
+ 
+-  // 减少页面的引用计数
+-  pages_[frame_id].pin_count_--;
+-
+-  // 如果页面的引用计数降至0，则设置为可逐出
+-  if (pages_[frame_id].pin_count_ == 0) {
++  // 没人 pin 了，这个帧才可以被驱逐
++  if (frame.pin_count_ == 0) {
+     replacer_->SetEvictable(frame_id, true);
+   }
+-
+   return true;
+ }
+ 
+ auto BufferPoolManagerInstance::FlushPgImp(page_id_t page_id) -> bool {
+   if (page_id == INVALID_PAGE_ID) {
+-    return false;  // 无效的页面ID，返回false
++    return false;
+   }
+ 
+   std::scoped_lock<std::mutex> lock(latch_);
+-  frame_id_t frame_id;
+ 
+-  // 如果在页表中找不到该页面，返回false
++  frame_id_t frame_id;
+   if (!page_table_->Find(page_id, frame_id)) {
+     return false;
+   }
+ 
+-  // 将页面内容写回磁盘
+-  disk_manager_->WritePage(page_id, pages_[frame_id].data_);
++  Page &frame = pages_[frame_id];
++  // 不论脏不脏都要写，写完清脏位（原实现漏了这一步）
++  disk_manager_->WritePage(page_id, frame.GetData());
++  frame.is_dirty_ = false;
+   return true;
+ }
+ 
+ void BufferPoolManagerInstance::FlushAllPgsImp() {
+   std::scoped_lock<std::mutex> lock(latch_);
+-  // 遍历所有帧并刷新每个页面
+-  for (size_t frame_id = 0; frame_id < pool_size_; frame_id++) {
+-    FlushPgImp(pages_[frame_id].GetPageId());
++
++  // 注意：这里不能调用 FlushPgImp()，因为本函数已经持有 latch_，
++  // 而 latch_ 是不可重入的 std::mutex，会导致自死锁。
++  for (size_t i = 0; i < pool_size_; i++) {
++    Page &frame = pages_[i];
++    if (frame.page_id_ == INVALID_PAGE_ID) {
++      continue;
++    }
++    disk_manager_->WritePage(frame.page_id_, frame.GetData());
++    frame.is_dirty_ = false;
+   }
+ }
+ 
+@@ -226,33 +193,27 @@ auto BufferPoolManagerInstance::DeletePgImp(page_id_t page_id) -> bool {
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+   frame_id_t frame_id;
+-  // 如果在页表中找不到该页面，返回true
+   if (!page_table_->Find(page_id, frame_id)) {
+-    return true;
++    return true;  // 页本来就不在池里，视作删除成功
+   }
+ 
+-  // 如果页面仍被引用，返回false
+-  if (pages_[frame_id].GetPinCount() > 0) {
+-    return false;
++  Page &frame = pages_[frame_id];
++  if (frame.pin_count_ > 0) {
++    return false;  // 还被 pin 着，删不了
+   }
+ 
+-  // 从替换策略中移除该页面
++  // 从 replacer 里摘掉（此时 pin_count_ 为 0，一定是 evictable）
+   replacer_->Remove(frame_id);
++  page_table_->Remove(page_id);
+ 
+-  // 重置页面内容并更新状态
+-  pages_[frame_id].ResetMemory();
+-  pages_[frame_id].page_id_ = INVALID_PAGE_ID;
+-  pages_[frame_id].pin_count_ = 0;
+-  pages_[frame_id].is_dirty_ = false;
++  frame.ResetMemory();
++  frame.page_id_ = INVALID_PAGE_ID;
++  frame.is_dirty_ = false;
++  frame.pin_count_ = 0;
+ 
+-  // 从页表中移除该页面，并将其添加到空闲列表
+-  page_table_->Remove(page_id);
+   free_list_.push_back(frame_id);
+   DeallocatePage(page_id);
+-
+   return true;
+ }
+ 
+-auto BufferPoolManagerInstance::AllocatePage() -> page_id_t { return next_page_id_++; }
+-
+ }  // namespace bustub
+diff --git a/buffer/lru_k_replacer.cpp b/buffer/lru_k_replacer.cpp
+index 7bbfa27..19565fd 100644
+--- a/buffer/lru_k_replacer.cpp
++++ b/buffer/lru_k_replacer.cpp
+@@ -11,177 +11,169 @@
+ //===----------------------------------------------------------------------===//
+ 
+ #include "buffer/lru_k_replacer.h"
++#include <iterator>
++#include <stdexcept>
+ 
+ namespace bustub {
+ 
+ LRUKReplacer::LRUKReplacer(size_t num_frames, size_t k) : replacer_size_(num_frames), k_(k) {}
+ 
+-/**
+- * 尝试逐出一个页面。
+- * @param frame_id 指向将要被逐出的帧ID的指针。
+- * @return 如果成功逐出页面，返回true；否则返回false。
+- */
+ auto LRUKReplacer::Evict(frame_id_t *frame_id) -> bool {
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+-  // 检查当前是否有可逐出的页面
+   if (curr_size_ == 0) {
+-    return false;  // 没有可逐出的页面
++    return false;
+   }
+ 
+-  // 优先从历史列表中逐出页面
++  // 1. 优先淘汰 backward k-distance 为 +inf 的帧（访问次数 < k），
++  //    它们都在 history_list_ 里；多个 +inf 时淘汰「最早一次访问」最早的，
++  //    也就是 history_list_ 的尾部。
++  frame_id_t victim = -1;
++  auto hist_it = history_list_.end();
+   for (auto it = history_list_.rbegin(); it != history_list_.rend(); ++it) {
+-    auto frame = *it;
+-    // 检查页面是否可逐出
+-    if (is_evictable_[frame]) {
+-      // 重置访问次数并从列表中移除
+-      access_count_[frame] = 0;
+-      auto list_it = history_map_.find(frame);
+-      if (list_it != history_map_.end()) {
+-        history_list_.erase(list_it->second);
+-        history_map_.erase(list_it);
+-      }
+-      *frame_id = frame;
+-      curr_size_--;
+-      is_evictable_[frame] = false;
+-      return true;  // 页面被成功逐出
++    auto ev = is_evictable_.find(*it);
++    if (ev != is_evictable_.end() && ev->second) {
++      victim = *it;
++      hist_it = std::next(it).base();  // 反向迭代器转正向迭代器
++      break;
+     }
+   }
+ 
+-  // 如果历史列表中没有可逐出的页面，尝试从缓存列表中逐出
+-  for (auto it = cache_list_.rbegin(); it != cache_list_.rend(); ++it) {
+-    auto frame = *it;
+-    if (is_evictable_[frame]) {
+-      access_count_[frame] = 0;
+-      auto list_it = cache_map_.find(frame);
+-      if (list_it != cache_map_.end()) {
+-        cache_list_.erase(list_it->second);
+-        cache_map_.erase(list_it);
++  if (victim == -1) {
++    // 2. 没有 +inf 的候选，就在 cache_list_ 里淘汰 k-距离最大的，
++    //    也就是最久没有访问过的（链表尾部）。
++    auto cache_it = cache_list_.end();
++    for (auto it = cache_list_.rbegin(); it != cache_list_.rend(); ++it) {
++      auto ev = is_evictable_.find(*it);
++      if (ev != is_evictable_.end() && ev->second) {
++        victim = *it;
++        cache_it = std::next(it).base();
++        break;
+       }
+-      *frame_id = frame;
+-      curr_size_--;
+-      is_evictable_[frame] = false;
+-      return true;  // 页面被成功逐出
+     }
++    if (victim == -1) {
++      return false;
++    }
++    cache_map_.erase(victim);
++    cache_list_.erase(cache_it);
++    *frame_id = victim;
++  } else {
++    history_map_.erase(victim);
++    history_list_.erase(hist_it);
++    *frame_id = victim;
+   }
+ 
+-  return false;  // 没有页面被逐出
++  access_count_.erase(victim);
++  is_evictable_.erase(victim);
++  curr_size_--;
++  return true;
+ }
+ 
+-/**
+- * 记录对指定页面的访问。
+- * @param frame_id 被访问的帧ID。
+- */
+ void LRUKReplacer::RecordAccess(frame_id_t frame_id) {
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+-  // 检查frame_id的有效性
+-  if (frame_id > static_cast<int>(replacer_size_)) {
+-    throw std::exception();  // 抛出异常
++  // 越界检查：合法下标是 [0, replacer_size_)，原实现写成 > 造成 off-by-one
++  if (frame_id < 0 || static_cast<size_t>(frame_id) >= replacer_size_) {
++    throw std::out_of_range("LRUKReplacer::RecordAccess: invalid frame id");
+   }
+ 
+-  // 增加访问次数
++  current_timestamp_++;
++
++  // 新帧默认不可驱逐，等 SetEvictable 来决定；用 find 而不是 operator[]，
++  // 避免仅仅因为「查过一次」就在表里凭空插入条目
++  if (access_count_.find(frame_id) == access_count_.end()) {
++    access_count_[frame_id] = 0;
++    is_evictable_[frame_id] = false;
++  }
+   access_count_[frame_id]++;
++  const size_t cnt = access_count_[frame_id];
+ 
+-  // 根据访问次数将页面移动到适当的列表
+-  if (access_count_[frame_id] == k_) {
+-    // 达到k次访问，移动到缓存列表
+-    // 从历史列表中移除
+-    auto hist_it = history_map_.find(frame_id);
+-    if (hist_it != history_map_.end()) {
+-      history_list_.erase(hist_it->second);
+-      history_map_.erase(hist_it);
++  if (cnt < k_) {
++    // 距离仍是 +inf：只按「第一次访问」的先后排队，同一帧不重复入队。
++    // 不能在每次访问时把它挪到表头——history 里的帧 k-距离全是 +inf，
++    // 谁先谁后只看第一次访问时间；挪表头会把「刚被访问过的老帧」排到
++    // 队尾，淘汰顺序整反（官方 Evict 测试查的就是这个）。
++    if (history_map_.find(frame_id) == history_map_.end()) {
++      history_list_.push_front(frame_id);
++      history_map_[frame_id] = history_list_.begin();
+     }
+-    // 添加到缓存列表
+-    cache_list_.push_front(frame_id);
+-    cache_map_[frame_id] = cache_list_.begin();
+-  } else if (access_count_[frame_id] > k_) {
+-    // 超过k次访问，更新在缓存列表中的位置
+-    auto cache_it = cache_map_.find(frame_id);
+-    if (cache_it != cache_map_.end()) {
+-      cache_list_.erase(cache_it->second);
++  } else {
++    // 访问次数达到 k，进入「有有限 k-距离」的集合
++    auto old = history_map_.find(frame_id);
++    if (old != history_map_.end()) {
++      history_list_.erase(old->second);
++      history_map_.erase(old);
++    }
++    auto old_cache = cache_map_.find(frame_id);
++    if (old_cache != cache_map_.end()) {
++      cache_list_.erase(old_cache->second);
++      cache_map_.erase(old_cache);
+     }
+-    // 将frame移动到缓存列表的前端
+     cache_list_.push_front(frame_id);
+     cache_map_[frame_id] = cache_list_.begin();
+-  } else {
+-    // 未达到k次访问，加入或保留在历史列表
+-    // 如果访问次数未达到k，且frame不在历史列表中，将其添加到历史列表
+-    if (history_map_.count(frame_id) == 0U) {
+-      history_list_.push_front(frame_id);
+-      history_map_[frame_id] = history_list_.begin();
+-    }
+   }
+ }
+ 
+-/**
+- * 设置指定页面的逐出状态。
+- * @param frame_id 要设置的帧ID。
+- * @param set_evictable 是否可逐出。
+- */
+ void LRUKReplacer::SetEvictable(frame_id_t frame_id, bool set_evictable) {
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+-  // 检查frame_id的有效性
+-  if (frame_id > static_cast<int>(replacer_size_)) {
+-    throw std::exception();  // 抛出异常
++  if (frame_id < 0 || static_cast<size_t>(frame_id) >= replacer_size_) {
++    throw std::out_of_range("LRUKReplacer::SetEvictable: invalid frame id");
+   }
+ 
+-  // 如果访问次数为0，忽略操作
+-  if (access_count_[frame_id] == 0) {
++  // 该帧没有被 RecordAccess 记录过：什么也不做
++  auto cnt = access_count_.find(frame_id);
++  if (cnt == access_count_.end()) {
+     return;
+   }
+ 
+-  // 更新逐出状态和当前大小
+-  if (set_evictable != is_evictable_[frame_id]) {
+-    curr_size_ += (set_evictable ? 1 : -1);
++  auto ev = is_evictable_.find(frame_id);
++  const bool old = (ev != is_evictable_.end()) && ev->second;
++  if (old == set_evictable) {
++    return;  // 状态没变，size 不该动
+   }
++
+   is_evictable_[frame_id] = set_evictable;
++  if (set_evictable) {
++    curr_size_++;
++  } else {
++    // curr_size_ 是 size_t，先确认不是 0 再减，避免回绕成天文数字
++    if (curr_size_ > 0) {
++      curr_size_--;
++    }
++  }
+ }
+ 
+-/**
+- * @brief 从LRUK替换器中移除指定帧ID的函数。
+- *
+- * @param frame_id 要移除的帧ID。
+- *
+- * @throws std::exception 如果frame_id大于替换器的大小或其他错误情况。
+- */
+ void LRUKReplacer::Remove(frame_id_t frame_id) {
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+-  // 检查frame_id是否超出替换器的范围
+-  if (frame_id > static_cast<int>(replacer_size_)) {
+-    throw std::exception();
++  if (frame_id < 0 || static_cast<size_t>(frame_id) >= replacer_size_) {
++    throw std::out_of_range("LRUKReplacer::Remove: invalid frame id");
+   }
+ 
+-  auto cnt = access_count_[frame_id];
+-
+-  // 如果访问计数为0，则不执行任何操作，直接返回
+-  if (cnt == 0) {
+-    return;
++  if (access_count_.find(frame_id) == access_count_.end()) {
++    return;  // 没有这个帧，直接返回
+   }
+ 
+-  // 如果帧不可驱逐，则抛出异常
+-  if (!is_evictable_[frame_id]) {
+-    throw std::exception();
++  auto ev = is_evictable_.find(frame_id);
++  if (ev == is_evictable_.end() || !ev->second) {
++    throw std::runtime_error("LRUKReplacer::Remove: frame is not evictable");
+   }
+ 
+-  // 根据访问计数决定移除帧的位置
+-  if (cnt < k_) {
+-    // 从历史列表中移除
+-    history_list_.erase(history_map_[frame_id]);
+-    history_map_.erase(frame_id);
+-
+-  } else {
+-    // 从缓存列表中移除
+-    cache_list_.erase(cache_map_[frame_id]);
+-    cache_map_.erase(frame_id);
++  auto hist = history_map_.find(frame_id);
++  if (hist != history_map_.end()) {
++    history_list_.erase(hist->second);
++    history_map_.erase(hist);
++  }
++  auto cache = cache_map_.find(frame_id);
++  if (cache != cache_map_.end()) {
++    cache_list_.erase(cache->second);
++    cache_map_.erase(cache);
+   }
+ 
+-  // 更新当前大小、访问计数和帧的可驱逐状态
++  access_count_.erase(frame_id);
++  is_evictable_.erase(frame_id);
+   curr_size_--;
+-  access_count_[frame_id] = 0;
+-  is_evictable_[frame_id] = false;
+ }
+ 
+ auto LRUKReplacer::Size() -> size_t {
+diff --git a/container/hash/extendible_hash_table.cpp b/container/hash/extendible_hash_table.cpp
+index ec324f8..c1f99a2 100644
+--- a/container/hash/extendible_hash_table.cpp
++++ b/container/hash/extendible_hash_table.cpp
+@@ -10,10 +10,12 @@
+ //
+ //===----------------------------------------------------------------------===//
+ 
++#include <algorithm>
+ #include <cassert>
+ #include <cstdlib>
+ #include <functional>
+ #include <list>
++#include <string>
+ #include <utility>
+ 
+ #include "container/hash/extendible_hash_table.h"
+@@ -23,123 +25,119 @@ namespace bustub {
+ 
+ template <typename K, typename V>
+ ExtendibleHashTable<K, V>::ExtendibleHashTable(size_t bucket_size) : bucket_size_(bucket_size) {
+-  dir_.push_back(std::make_shared<Bucket>(bucket_size, 0));  // 构造函数：初始化一个可扩展哈希表
++  // 目录初始只有一项，指向一个局部深度为 0、全局深度也为 0 的空桶
++  dir_.push_back(std::make_shared<Bucket>(bucket_size, 0));
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::IndexOf(const K &key) -> size_t {
+-  int mask = (1 << global_depth_) - 1;  // 创建一个根据全局深度定位的掩码
+-  return std::hash<K>()(key) & mask;    // 应用掩码到键的哈希值
++  // 取哈希值的低 global_depth_ 位作为目录下标
++  const size_t mask = (1ULL << global_depth_) - 1;
++  return std::hash<K>()(key) & mask;
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetGlobalDepth() const -> int {
+-  std::scoped_lock<std::mutex> lock(latch_);  // 确保线程安全
+-  return GetGlobalDepthInternal();            // 获取全局深度
++  std::scoped_lock<std::mutex> lock(latch_);
++  return GetGlobalDepthInternal();
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetGlobalDepthInternal() const -> int {
+-  return global_depth_;  // 内部方法：获取全局深度（不加锁）
++  return global_depth_;
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetLocalDepth(int dir_index) const -> int {
+-  std::scoped_lock<std::mutex> lock(latch_);  // 确保线程安全
+-  return GetLocalDepthInternal(dir_index);    // 获取指定目录索引的本地深度
++  std::scoped_lock<std::mutex> lock(latch_);
++  return GetLocalDepthInternal(dir_index);
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetLocalDepthInternal(int dir_index) const -> int {
+-  return dir_[dir_index]->GetDepth();  // 内部方法：获取本地深度（不加锁）
++  return dir_[static_cast<size_t>(dir_index)]->GetDepth();
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetNumBuckets() const -> int {
+-  std::scoped_lock<std::mutex> lock(latch_);  // 确保线程安全
++  std::scoped_lock<std::mutex> lock(latch_);
+   return GetNumBucketsInternal();
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::GetNumBucketsInternal() const -> int {
+-  return num_buckets_;  // 内部方法：获取桶的数量（不加锁）
++  return num_buckets_;
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::Find(const K &key, V &value) -> bool {
+-  std::scoped_lock<std::mutex> lock(latch_);  // 确保线程安全
+-
+-  auto index = IndexOf(key);
+-  auto target_bucket = dir_[index];
+-
+-  return target_bucket->Find(key, value);  // 查找指定键的值
++  std::scoped_lock<std::mutex> lock(latch_);
++  return dir_[IndexOf(key)]->Find(key, value);
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::Remove(const K &key) -> bool {
+-  std::scoped_lock<std::mutex> lock(latch_);  // 确保线程安全
+-
+-  auto index = IndexOf(key);
+-  auto target_bucket = dir_[index];
+-
+-  return target_bucket->Remove(key);
++  std::scoped_lock<std::mutex> lock(latch_);
++  return dir_[IndexOf(key)]->Remove(key);
+ }
+ 
+ template <typename K, typename V>
+ void ExtendibleHashTable<K, V>::Insert(const K &key, const V &value) {
+-  // 加锁，保证线程安全
+   std::scoped_lock<std::mutex> lock(latch_);
+ 
+-  // 检查目标桶是否满，如果满则进行分裂处理
+-  while (dir_[IndexOf(key)]->IsFull()) {
+-    size_t index = IndexOf(key);
+-    auto target_bucket = dir_[index];
+-
+-    // 如果目标桶的深度等于全局深度，增加全局深度并扩展目录
+-    if (target_bucket->GetDepth() == GetGlobalDepthInternal()) {
+-      global_depth_++;
+-      int capacity = dir_.size();
+-      dir_.resize(capacity << 1);
+-      for (int i = 0; i < capacity; i++) {
+-        dir_[i + capacity] = dir_[i];
+-      }
++  // 1. 键已存在时只更新值。这一步必须放在分裂之前：否则对一个满桶做纯更新
++  //    也会白白分裂，GetNumBuckets / GetLocalDepth 的结果全都会错。
++  auto target_bucket = dir_[IndexOf(key)];
++  for (auto &item : target_bucket->GetItems()) {
++    if (item.first == key) {
++      item.second = value;
++      return;
+     }
++  }
+ 
+-    // 创建两个新桶以分裂目标桶的内容
+-    int mask = 1 << target_bucket->GetDepth();
+-    auto bucket_0 = std::make_shared<Bucket>(bucket_size_, target_bucket->GetDepth() + 1);
+-    auto bucket_1 = std::make_shared<Bucket>(bucket_size_, target_bucket->GetDepth() + 1);
+-
+-    // 将目标桶的元素重新分配到两个新桶中
+-    for (const auto &item : target_bucket->GetItems()) {
+-      size_t hash_key = std::hash<K>()(item.first);
+-      if ((hash_key & mask) != 0U) {
+-        bucket_1->Insert(item.first, item.second);
+-      } else {
+-        bucket_0->Insert(item.first, item.second);
+-      }
+-    }
++  // 2. 桶满了才分裂，直到这个键所在的桶出现空位
++  while (dir_[IndexOf(key)]->IsFull()) {
++    RedistributeBucket(dir_[IndexOf(key)]);
++  }
+ 
+-    num_buckets_++;
++  // 3. 此时必定有空位
++  dir_[IndexOf(key)]->Insert(key, value);
++}
+ 
+-    // 更新目录，使其指向新桶
+-    for (size_t i = 0; i < dir_.size(); i++) {
+-      if (dir_[i] == target_bucket) {
+-        dir_[i] = ((i & mask) != 0U) ? bucket_1 : bucket_0;
+-      }
++template <typename K, typename V>
++auto ExtendibleHashTable<K, V>::RedistributeBucket(std::shared_ptr<Bucket> bucket) -> void {
++  // 1. 局部深度 == 全局深度时，全局深度 +1 并把目录翻倍
++  if (bucket->GetDepth() == global_depth_) {
++    const size_t capacity = dir_.size();
++    global_depth_++;
++    dir_.resize(capacity * 2);
++    for (size_t i = 0; i < capacity; i++) {
++      dir_[i + capacity] = dir_[i];
+     }
+   }
+ 
+-  // 插入或更新键值对
+-  auto target_bucket = dir_[IndexOf(key)];
+-  for (auto &item : target_bucket->GetItems()) {
+-    if (item.first == key) {
+-      item.second = value;
+-      return;
++  // 2. 新建一个兄弟桶，把新增那一位为 1 的键搬过去。
++  //    用 splice 直接搬链表节点，不走 Bucket::Insert，避免桶满时丢键。
++  const size_t mask = 1ULL << bucket->GetDepth();
++  auto new_bucket = std::make_shared<Bucket>(bucket_size_, bucket->GetDepth() + 1);
++  auto &old_items = bucket->GetItems();
++  auto &new_items = new_bucket->GetItems();
++  for (auto it = old_items.begin(); it != old_items.end();) {
++    if ((std::hash<K>()(it->first) & mask) != 0U) {
++      new_items.splice(new_items.end(), old_items, it++);
++    } else {
++      ++it;
+     }
+   }
++  bucket->IncrementDepth();
++  num_buckets_++;
+ 
+-  target_bucket->Insert(key, value);
++  // 3. 把原本指向旧桶的目录项按新增那一位掰成两半
++  for (size_t i = 0; i < dir_.size(); i++) {
++    if (dir_[i] == bucket) {
++      dir_[i] = ((i & mask) != 0U) ? new_bucket : bucket;
++    }
++  }
+ }
+ 
+ //===--------------------------------------------------------------------===//
+@@ -151,34 +149,41 @@ ExtendibleHashTable<K, V>::Bucket::Bucket(size_t array_size, int depth) : size_(
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::Bucket::Find(const K &key, V &value) -> bool {
+-  // 使用 std::any_of 在 list_ 中查找键
+-  return std::any_of(list_.begin(), list_.end(), [&key, &value](const auto &item) {
++  for (const auto &item : list_) {
+     if (item.first == key) {
+       value = item.second;
+       return true;
+     }
+-    return false;
+-  });
++  }
++  return false;
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::Bucket::Remove(const K &key) -> bool {
+-  auto it = std::find_if(list_.begin(), list_.end(), [&key](const auto &item) { return item.first == key; });
+-
+-  if (it != list_.end()) {
+-    list_.erase(it);  // 使用 erase 移除找到的元素
+-    return true;
++  for (auto it = list_.begin(); it != list_.end(); ++it) {
++    if (it->first == key) {
++      list_.erase(it);
++      return true;
++    }
+   }
+-
+   return false;
+ }
+ 
+ template <typename K, typename V>
+ auto ExtendibleHashTable<K, V>::Bucket::Insert(const K &key, const V &value) -> bool {
++  // 1. 键已存在则只更新值
++  for (auto &item : list_) {
++    if (item.first == key) {
++      item.second = value;
++      return true;
++    }
++  }
++  // 2. 桶满则插入失败
+   if (IsFull()) {
+-    return false;  // 如果桶已满，返回 false
++    return false;
+   }
+-  list_.emplace_back(key, value);  // 否则添加键值对
++  // 3. 正常插入
++  list_.emplace_back(key, value);
+   return true;
+ }
+ 
+diff --git a/include/buffer/buffer_pool_manager_instance.h b/include/buffer/buffer_pool_manager_instance.h
+index 73a8793..d7e7b60 100644
+--- a/include/buffer/buffer_pool_manager_instance.h
++++ b/include/buffer/buffer_pool_manager_instance.h
+@@ -176,6 +176,14 @@ class BufferPoolManagerInstance : public BufferPoolManager {
+     // This is a no-nop right now without a more complex data structure to track deallocated pages
+   }
+ 
++  /**
++   * @brief Pick a frame for a page that is about to be brought in: reuse a free frame, otherwise evict a
++   * victim through the replacer and write it back first if it is dirty. Caller must hold latch_.
++   * @param frame_id output parameter for the chosen frame
++   * @return true if a frame was found
++   */
++  auto GetAvailableFrame(frame_id_t *frame_id) -> bool;
++
+   // TODO(student): You may add additional private members and helper functions
+ };
+ }  // namespace bustub

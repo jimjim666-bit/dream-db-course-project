@@ -1,0 +1,83 @@
+Project #1 (Buffer Pool) 验证记录
+生成时间: 2026-11-15 18:53:35
+环境: WSL2 Ubuntu 22.04.5 / g++ 11.4.0 / clang 14.0.0 / cmake 3.22.1 / Debug + ASAN
+被测代码: project1-buffer-pool/src（修复版）
+==============================================================================
+
+[1] 官方测试 (bustub_initial/test) + 补充测试 (extra_test)
+
+extendible_hash_table_test -> [  PASSED  ] 12 tests. 
+lru_k_replacer_test -> [  PASSED  ] 4 tests. 
+buffer_pool_manager_instance_test -> [  PASSED  ] 13 tests. 
+extra_test -> [  PASSED  ] 9 tests. 
+
+==============================================================================
+
+[2] clang-format (课程 .clang-format, --dry-run --Werror)
+
+[clang-format 14.0.0]
+  CLEAN  src/include/container/hash/extendible_hash_table.h
+  CLEAN  src/container/hash/extendible_hash_table.cpp
+  CLEAN  src/include/buffer/lru_k_replacer.h
+  CLEAN  src/buffer/lru_k_replacer.cpp
+  CLEAN  src/include/buffer/buffer_pool_manager_instance.h
+  CLEAN  src/buffer/buffer_pool_manager_instance.cpp
+[clang-tidy -p build]
+
+[3] clang-tidy (-p build)
+
+src/include/container/hash/extendible_hash_table.h -> warnings=0
+src/container/hash/extendible_hash_table.cpp -> warnings=0
+src/include/buffer/lru_k_replacer.h -> warnings=0
+src/buffer/lru_k_replacer.cpp -> warnings=0
+src/include/buffer/buffer_pool_manager_instance.h -> warnings=0
+src/buffer/buffer_pool_manager_instance.cpp -> warnings=0
+TOTAL_WARNINGS=0
+
+==============================================================================
+
+[4] cpplint (课程 build_support/cpplint.py, --linelength=120)
+
+Done processing src/include/container/hash/extendible_hash_table.h
+Done processing src/container/hash/extendible_hash_table.cpp
+Done processing src/include/buffer/lru_k_replacer.h
+Done processing src/buffer/lru_k_replacer.cpp
+Done processing src/include/buffer/buffer_pool_manager_instance.h
+Done processing src/buffer/buffer_pool_manager_instance.cpp
+exit=0
+
+==============================================================================
+
+[5] 原始代码对照（同一份 extra_test，ASAN，真 Linux）
+
+=== extra_test (orig) ===
+[==========] Running 9 tests from 1 test suite.
+[ RUN      ] ExtraTest.FlushAllPagesDoesNotDeadlock
+extra_test.cpp:38: Failure
+[  FAILED  ] ExtraTest.FlushAllPagesDoesNotDeadlock (3071 ms)
+[ RUN      ] ExtraTest.FlushPageClearsDirtyFlag
+extra_test.cpp:63: Failure
+[  FAILED  ] ExtraTest.FlushPageClearsDirtyFlag (1 ms)
+[ RUN      ] ExtraTest.EvictionWritesBackDirtyPage
+[       OK ] ExtraTest.EvictionWritesBackDirtyPage (0 ms)
+[ RUN      ] ExtraTest.NullWhenPoolExhausted
+[       OK ] ExtraTest.NullWhenPoolExhausted (0 ms)
+[ RUN      ] ExtraTest.DeletePageSemantics
+[       OK ] ExtraTest.DeletePageSemantics (0 ms)
+[ RUN      ] ExtraTest.UpdateExistingKeyDoesNotSplit
+extra_test.cpp:145: Failure
+[  FAILED  ] ExtraTest.UpdateExistingKeyDoesNotSplit (0 ms)
+[ RUN      ] ExtraTest.StressInsertFindRemove
+[       OK ] ExtraTest.StressInsertFindRemove (12 ms)
+[ RUN      ] ExtraTest.LRUKPrefersUnderK
+[       OK ] ExtraTest.LRUKPrefersUnderK (0 ms)
+[ RUN      ] ExtraTest.RemoveAndSizeEdgeCases
+[       OK ] ExtraTest.RemoveAndSizeEdgeCases (0 ms)
+[==========] 9 tests from 1 test suite ran. (3088 ms total)
+[  PASSED  ] 6 tests.
+[  FAILED  ] 3 tests, listed below:
+[  FAILED  ] ExtraTest.FlushAllPagesDoesNotDeadlock
+[  FAILED  ] ExtraTest.FlushPageClearsDirtyFlag
+[  FAILED  ] ExtraTest.UpdateExistingKeyDoesNotSplit
+=== exit=0 (124 means it hung) ===
+
