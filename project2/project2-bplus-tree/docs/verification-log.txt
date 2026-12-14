@@ -17,21 +17,27 @@ make b_plus_tree_delete_test -j4
 测试结果
 --------
 1) ./test/b_plus_tree_insert_test
-   Running 3 tests from BPlusTreeConcurrentTestC1
-   [ OK ] InsertTest1
-   [ OK ] InsertTest2
-   [ OK ] ScaleTestC1            (池=5，9999 条，约 3.8s)
-   [ PASSED ] 3 tests.
+   [ RUN      ] BPlusTreeInsertTest.InsertTest1
+   [       OK ] InsertTest1
+   [ RUN      ] BPlusTreeInsertTest.InsertTest2
+   [       OK ] InsertTest2
+   [ RUN      ] BPlusTreeInsertTest.ScaleTestC1
+   [       OK ] ScaleTestC1            (池=5，9999 条，约 8.0s)
+   [  PASSED  ] 3 tests.
    原文见 insert_test.log
 
 2) ./test/b_plus_tree_concurrent_test
-   Running 5 tests from BPlusTreeConcurrentTest
-   [ OK ] InsertTest1
-   [ OK ] InsertTest2
-   [ OK ] DeleteTest1
-   [ OK ] DeleteTest2
-   [ OK ] MixTest
-   [ PASSED ] 5 tests.（连跑 3 轮均通过）
+   [ RUN      ] BPlusTreeConcurrentTest.InsertTest1
+   [       OK ] InsertTest1
+   [ RUN      ] BPlusTreeConcurrentTest.InsertTest2
+   [       OK ] InsertTest2
+   [ RUN      ] BPlusTreeConcurrentTest.DeleteTest1
+   [       OK ] DeleteTest1
+   [ RUN      ] BPlusTreeConcurrentTest.DeleteTest2
+   [       OK ] DeleteTest2
+   [ RUN      ] BPlusTreeConcurrentTest.MixTest
+   [       OK ] MixTest
+   [  PASSED  ] 5 tests.（移除全局锁后连续运行 10 轮均通过，单轮约 1.4s）
    原文见 concurrent_test.log
 
 3) ./test/b_plus_tree_delete_test
@@ -41,5 +47,6 @@ make b_plus_tree_delete_test -j4
 说明
 ----
 - 骨架未提供 b_plus_tree_sequential_scale_test 目标，未运行。
-- 并发用例当前依赖 b_plus_tree.h 中的树级兜底互斥量 op_latch_；
-  该兜底与 PDF「禁止全局锁」要求相悖，属于过渡措施，详见 report.md 第 4 节。
+- 并发控制为页面读写锁 + root_latch_ 根页号保护；FindLeafPage 取得根锁后
+  做根代际复核，换根时释放旧根并重试。未使用保护整棵树的全局锁。
+  详见 report.md 第 2、4 节。

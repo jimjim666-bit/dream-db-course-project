@@ -53,8 +53,16 @@ make b_plus_tree_delete_test -j4
 | `b_plus_tree_concurrent_test` | 5 | 全部 OK（InsertTest1/2、DeleteTest1/2、MixTest） |
 | `b_plus_tree_delete_test` | 0 启用（2 禁用） | 骨架默认禁用，无启用用例 |
 
-## 已知限制（务必先读 `docs/report.md`）
+实拍截图见 `screenshots/`（WSL 终端，返回码均为 0）：
 
-Task 4 的页面级 latch crabbing 骨架已就位（搜索走读锁、写操作走写锁、page_set 跟踪、根页号互斥保护）。
-但根叶子首次分裂换根场景下仍残留一处过期访问竞态；为让并发用例稳定通过，当前在 `Insert/Remove` 外层临时加了一把树级互斥量 `op_latch_` 兜底。
-**该兜底属于全局锁，与 PDF「不得使用全局范围锁保护数据结构」的要求相悖，仅作为临时过渡，正式提交前需要移除并改用纯页面级 crabbing。** 详见报告「已知问题与后续工作」。
+- `real-01-insert-and-concurrent.png`：插入 3/3、并发 5/5
+- `real-02-concurrent-repeats.png`：并发连续多轮通过
+- `real-03-delete-disabled.png`：删除测试 0 启用、2 个 DISABLED
+
+## 并发实现说明
+
+Task 4 使用页面读写锁做 latch crabbing：搜索拿子页读锁后释放父锁，插入 / 删除走写锁并在修改、分裂 / 合并结束后统一释放；`root_page_id_` 由独立的 `root_latch_` 保护。针对换根瞬间旧根页锁上的过期访问，`FindLeafPage` 在取得根锁后做根页号代际复核，发现已换根即释放并重试，根塌缩为空时返回空指针由上层重试。
+
+**没有使用保护整棵树的全局锁。** 写路径目前采用持有祖先写锁到修改结束的保守策略（并发度偏保守），后续可按教程优化为“子节点安全后提前释放祖先锁”。详见 `docs/report.md`。
+
+并发用例修复后已连续运行 10 轮全部通过。

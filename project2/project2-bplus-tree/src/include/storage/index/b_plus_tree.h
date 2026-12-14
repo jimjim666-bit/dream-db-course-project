@@ -121,8 +121,6 @@ class BPlusTree {
   int internal_max_size_;
   /** @brief Protects reads/writes of `root_page_id_` across threads. */
   std::mutex root_latch_;
-  /** @brief Coarse guard serializing write operations while the per-page crabbing settles. */
-  std::mutex op_latch_;
 };
 
 }  // namespace bustub

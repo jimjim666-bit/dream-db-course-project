@@ -39,6 +39,10 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
   }
   std::vector<Page *> held;
   Page *leaf_page = FindLeafPage(key, OpType::kSearch, transaction, held);
+  if (leaf_page == nullptr) {
+    ReleaseAllLocks(transaction, held, false);
+    return false;
+  }
   auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
   int idx = leaf->Lookup(key, comparator_);
   bool found = false;
@@ -62,30 +66,50 @@ auto BPLUSTREE_TYPE::GetValue(const KeyType &key, std::vector<ValueType> *result
  */
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transaction *transaction) -> bool {
-  std::lock_guard<std::mutex> op_guard(op_latch_);
-  root_latch_.lock();
-  if (IsEmpty()) {
+  for (;;) {
+    // Empty-tree creation is serialized on root_latch_ and double-checked so
+    // two threads can never create competing roots.
+    root_latch_.lock();
+    if (root_page_id_ == INVALID_PAGE_ID) {
+      page_id_t root_id;
+      Page *root_page = buffer_pool_manager_->NewPage(&root_id);
+      if (root_page == nullptr) {
+        root_latch_.unlock();
+        return false;
+      }
+      auto *root_leaf = reinterpret_cast<LeafPage *>(root_page->GetData());
+      root_leaf->Init(root_id, INVALID_PAGE_ID, leaf_max_size_);
+      root_leaf->Insert(key, value, comparator_);
+      root_page_id_ = root_id;
+      root_latch_.unlock();
+      UpdateRootPageId(1);
+      buffer_pool_manager_->UnpinPage(root_id, true);
+      return true;
+    }
     root_latch_.unlock();
-    StartNewTree(key, value, transaction);
+
+    std::vector<Page *> held;
+    Page *leaf_page = FindLeafPage(key, OpType::kInsert, transaction, held);
+    if (leaf_page == nullptr) {
+      // Root collapsed / swapped concurrently; restart from the current root.
+      ReleaseAllLocks(transaction, held, true);
+      continue;
+    }
+    auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
+
+    if (!leaf->Insert(key, value, comparator_)) {
+      ReleaseAllLocks(transaction, held, true);
+      return false;
+    }
+    if (leaf->GetSize() >= leaf->GetMaxSize()) {
+      Page *new_page = nullptr;
+      KeyType sep{};
+      SplitLeaf(leaf_page, new_page, sep);
+      InsertIntoParent(leaf_page, new_page, sep, transaction);
+    }
+    ReleaseAllLocks(transaction, held, true);
     return true;
   }
-  root_latch_.unlock();
-  std::vector<Page *> held;
-  Page *leaf_page = FindLeafPage(key, OpType::kInsert, transaction, held);
-  auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
-
-  if (!leaf->Insert(key, value, comparator_)) {
-    ReleaseAllLocks(transaction, held, true);
-    return false;
-  }
-  if (leaf->GetSize() >= leaf->GetMaxSize()) {
-    Page *new_page = nullptr;
-    KeyType sep{};
-    SplitLeaf(leaf_page, new_page, sep);
-    InsertIntoParent(leaf_page, new_page, sep, transaction);
-  }
-  ReleaseAllLocks(transaction, held, true);
-  return true;
 }
 
 /*****************************************************************************
@@ -100,12 +124,15 @@ auto BPLUSTREE_TYPE::Insert(const KeyType &key, const ValueType &value, Transact
  */
 INDEX_TEMPLATE_ARGUMENTS
 void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
-  std::lock_guard<std::mutex> op_guard(op_latch_);
   if (IsEmpty()) {
     return;
   }
   std::vector<Page *> held;
   Page *leaf_page = FindLeafPage(key, OpType::kDelete, transaction, held);
+  if (leaf_page == nullptr) {
+    ReleaseAllLocks(transaction, held, true);
+    return;
+  }
   auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
   int idx = leaf->Lookup(key, comparator_);
   if (idx == -1) {
@@ -117,8 +144,12 @@ void BPLUSTREE_TYPE::Remove(const KeyType &key, Transaction *transaction) {
   if (leaf->IsRootPage()) {
     // A root leaf that became empty is deleted and the tree is empty again.
     if (leaf->GetSize() == 0) {
-      buffer_pool_manager_->DeletePage(leaf->GetPageId());
-      root_page_id_ = INVALID_PAGE_ID;
+      page_id_t old_root = leaf->GetPageId();
+      {
+        std::lock_guard<std::mutex> g(root_latch_);
+        root_page_id_ = INVALID_PAGE_ID;
+      }
+      buffer_pool_manager_->DeletePage(old_root);
     }
   } else if (leaf->GetSize() < leaf->GetMinSize()) {
     CoalesceOrRedistribute(leaf_page, transaction);
@@ -165,12 +196,17 @@ auto BPLUSTREE_TYPE::Begin(const KeyType &key) -> INDEXITERATOR_TYPE {
   }
   std::vector<Page *> held;
   Page *leaf_page = FindLeafPage(key, OpType::kSearch, nullptr, held);
+  if (leaf_page == nullptr) {
+    return INDEXITERATOR_TYPE();
+  }
   auto *leaf = reinterpret_cast<LeafPage *>(leaf_page->GetData());
   int idx = leaf->Lookup(key, comparator_);
   if (idx == -1) {
     idx = 0;
   }
-  // The leaf pin/latch is transferred to the iterator; drop the bookkeeping entry.
+  // The iterator owns only the pin; release the leaf R latch acquired during
+  // traversal so it is not leaked (iterator destructor unpins the page).
+  leaf_page->RUnlatch();
   held.clear();
   return INDEXITERATOR_TYPE(leaf_page, idx, buffer_pool_manager_);
 }
@@ -216,15 +252,47 @@ void BPLUSTREE_TYPE::UpdateRootPageId(int insert_record) {
 INDEX_TEMPLATE_ARGUMENTS
 auto BPLUSTREE_TYPE::FindLeafPage(const KeyType &key, OpType op, Transaction *transaction,
                                   std::vector<Page *> &held) -> Page * {
-  root_latch_.lock();
-  Page *page = buffer_pool_manager_->FetchPage(root_page_id_);
-  root_latch_.unlock();
-  auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
-  if (op == OpType::kSearch) {
-    page->RLatch();
-  } else {
-    page->WLatch();
+  Page *page = nullptr;
+  page_id_t root_id = INVALID_PAGE_ID;
+
+  // Acquire the root latch and verify the root generation after taking the
+  // page latch. If a concurrent root split/root collapse changed root_page_id_
+  // in the meantime, drop everything and try the current root again. Once the
+  // root page latch is held and the generation matches, a root swap cannot
+  // happen until we release it (the swapper needs that same root write latch).
+  for (;;) {
+    root_latch_.lock();
+    root_id = root_page_id_;
+    if (root_id == INVALID_PAGE_ID) {
+      root_latch_.unlock();
+      return nullptr;
+    }
+    page = buffer_pool_manager_->FetchPage(root_id);
+    root_latch_.unlock();
+
+    if (op == OpType::kSearch) {
+      page->RLatch();
+    } else {
+      page->WLatch();
+    }
+
+    root_latch_.lock();
+    bool still_root = (root_page_id_ == root_id);
+    root_latch_.unlock();
+
+    if (still_root) {
+      break;
+    }
+
+    if (op == OpType::kSearch) {
+      page->RUnlatch();
+    } else {
+      page->WUnlatch();
+    }
+    buffer_pool_manager_->UnpinPage(root_id, false);
   }
+
+  auto *node = reinterpret_cast<BPlusTreePage *>(page->GetData());
   held.push_back(page);
   if (transaction != nullptr) {
     transaction->AddIntoPageSet(page);
@@ -463,7 +531,10 @@ void BPLUSTREE_TYPE::Coalesce(Page *parent_page, Page *node_page, Page *sib_page
     page_id_t child_id = reinterpret_cast<InternalPage *>(parent)->ValueAt(0);
     Page *child_page = buffer_pool_manager_->FetchPage(child_id);
     reinterpret_cast<BPlusTreePage *>(child_page->GetData())->SetParentPageId(INVALID_PAGE_ID);
-    root_page_id_ = child_id;
+    {
+      std::lock_guard<std::mutex> g(root_latch_);
+      root_page_id_ = child_id;
+    }
     UpdateRootPageId(0);
     buffer_pool_manager_->UnpinPage(child_id, true);
     buffer_pool_manager_->DeletePage(parent->GetPageId());

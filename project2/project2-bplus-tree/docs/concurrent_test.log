@@ -3,17 +3,17 @@ Running main() from gmock_main.cc
 [----------] Global test environment set-up.
 [----------] 5 tests from BPlusTreeConcurrentTest
 [ RUN      ] BPlusTreeConcurrentTest.InsertTest1
-[       OK ] BPlusTreeConcurrentTest.InsertTest1 (546 ms)
+[       OK ] BPlusTreeConcurrentTest.InsertTest1 (1102 ms)
 [ RUN      ] BPlusTreeConcurrentTest.InsertTest2
-[       OK ] BPlusTreeConcurrentTest.InsertTest2 (150 ms)
+[       OK ] BPlusTreeConcurrentTest.InsertTest2 (292 ms)
 [ RUN      ] BPlusTreeConcurrentTest.DeleteTest1
 [       OK ] BPlusTreeConcurrentTest.DeleteTest1 (2 ms)
 [ RUN      ] BPlusTreeConcurrentTest.DeleteTest2
-[       OK ] BPlusTreeConcurrentTest.DeleteTest2 (1 ms)
+[       OK ] BPlusTreeConcurrentTest.DeleteTest2 (2 ms)
 [ RUN      ] BPlusTreeConcurrentTest.MixTest
-[       OK ] BPlusTreeConcurrentTest.MixTest (1 ms)
-[----------] 5 tests from BPlusTreeConcurrentTest (703 ms total)
+[       OK ] BPlusTreeConcurrentTest.MixTest (2 ms)
+[----------] 5 tests from BPlusTreeConcurrentTest (1405 ms total)
 
 [----------] Global test environment tear-down
-[==========] 5 tests from 1 test suite ran. (703 ms total)
+[==========] 5 tests from 1 test suite ran. (1407 ms total)
 [  PASSED  ] 5 tests.
