@@ -1,0 +1,45 @@
+Project 2 B+ Tree — 验证日志
+================================
+
+环境
+----
+- WSL2 Ubuntu 24.04，g++ 13.3.0，CMake 3.28，Make
+- 骨架：Bustub（CMU 15-445 Fall 2022 风格）
+- 缓冲池：BufferPoolManagerInstance（Project 1）
+
+构建
+----
+mkdir build && cd build && cmake ..
+make b_plus_tree_insert_test -j4
+make b_plus_tree_concurrent_test -j4
+make b_plus_tree_delete_test -j4
+
+测试结果
+--------
+1) ./test/b_plus_tree_insert_test
+   Running 3 tests from BPlusTreeConcurrentTestC1
+   [ OK ] InsertTest1
+   [ OK ] InsertTest2
+   [ OK ] ScaleTestC1            (池=5，9999 条，约 3.8s)
+   [ PASSED ] 3 tests.
+   原文见 insert_test.log
+
+2) ./test/b_plus_tree_concurrent_test
+   Running 5 tests from BPlusTreeConcurrentTest
+   [ OK ] InsertTest1
+   [ OK ] InsertTest2
+   [ OK ] DeleteTest1
+   [ OK ] DeleteTest2
+   [ OK ] MixTest
+   [ PASSED ] 5 tests.（连跑 3 轮均通过）
+   原文见 concurrent_test.log
+
+3) ./test/b_plus_tree_delete_test
+   骨架内用例默认 DISABLED_ 前缀，启用用例 0 个（2 个禁用）。
+   原文见 delete_test.log
+
+说明
+----
+- 骨架未提供 b_plus_tree_sequential_scale_test 目标，未运行。
+- 并发用例当前依赖 b_plus_tree.h 中的树级兜底互斥量 op_latch_；
+  该兜底与 PDF「禁止全局锁」要求相悖，属于过渡措施，详见 report.md 第 4 节。
